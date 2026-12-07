@@ -1,0 +1,18 @@
+{
+  "name": "omp-temporal-awareness-extension",
+  "version": "0.1.0",
+  "description": "Append-only temporal awareness extension for Oh My Pi (OMP): per-turn wall-clock headers, tool duration telemetry, and toggleable periodic anchors without breaking prefix caching.",
+  "license": "MIT",
+  "homepage": "https://github.com/MSA545/omp-temporal-awareness-extension",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MSA545/omp-temporal-awareness-extension.git"
+  },
+  "keywords": ["pi-package", "omp-extension", "temporal-awareness"],
+  "omp": {
+    "extensions": ["./extensions/temporal-harness.ts"]
+  },
+  "pi": {
+    "extensions": ["./extensions/temporal-harness.ts"]
+  }
+}
