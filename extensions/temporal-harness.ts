@@ -258,6 +258,22 @@ function writeTrace(record: Record<string, unknown>): void {
   }
 }
 
+let shadowDirReady = false;
+
+function writeShadow(record: Record<string, unknown>): void {
+  try {
+    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".omp", "agent");
+    const filePath = join(agentDir, "temporal-harness", "todo-shadow.jsonl");
+    if (!shadowDirReady) {
+      mkdirSync(dirname(filePath), { recursive: true });
+      shadowDirReady = true;
+    }
+    void appendFile(filePath, `${JSON.stringify(record)}\n`, "utf8").catch(() => {});
+  } catch {
+    // Phase 0 telemetry must never interrupt an agent turn.
+  }
+}
+
 function traceError(where: string, err: unknown): void {
   writeTrace({
     ts: new Date().toISOString(),
@@ -289,7 +305,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   const completedToolIds = new Set<string>();
   let activeModel = "unknown";
 
-  const persistState = (): void => {
+  let persistTimer: NodeJS.Timeout | null = null;
+  let persistPending = false;
+
+  const persistStateNow = (): void => {
     try {
       if (typeof pi.appendEntry === "function") {
         pi.appendEntry(STATE_ENTRY_TYPE, {
@@ -300,6 +319,28 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     } catch (err) {
       traceError("persistState", err);
     }
+  };
+
+  const flushPersist = (): void => {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (!persistPending) return;
+    persistPending = false;
+    persistStateNow();
+  };
+
+  // Debounce: collapse turn/anchor/command bursts into one session entry write.
+  const persistState = (): void => {
+    persistPending = true;
+    if (persistTimer !== null) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (!persistPending) return;
+      persistPending = false;
+      persistStateNow();
+    }, 300);
   };
 
   const updateStatus = (ctx: ExtensionContext): void => {
@@ -446,6 +487,41 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     inflightTools.set(id, {
       name: String(event.toolName ?? event.name ?? "tool"),
       startMs: Date.now(),
+    });
+  };
+
+  // Phase 0 (proposal v2): log todo tool calls + best-effort shadow state.
+  // Read-only telemetry; no context injection. Verifies the real `input` shape.
+  const recordTodoShadow = (rawEvent: unknown, ctx: ExtensionContext): void => {
+    if (!state.enabled || isSubagentContext(ctx)) return;
+    const event = (rawEvent ?? {}) as ToolEvent;
+    const name = String(event.toolName ?? event.name ?? "");
+    if (name !== "todo") return;
+    const loose = event as unknown as { input?: unknown; args?: unknown; arguments?: unknown };
+    const input = loose.input ?? loose.args ?? loose.arguments ?? null;
+    let shadow: Record<string, unknown> | null = null;
+    let parseError: string | null = null;
+    try {
+      const inp = (typeof input === "string" ? JSON.parse(input) : input) as Record<string, unknown> | null;
+      shadow = {
+        op: inp?.op ?? null,
+        task: inp?.task ?? null,
+        inProgress: Array.isArray(inp?.items)
+          ? (inp.items as Array<Record<string, unknown>>)
+              .filter((it) => it?.status === "in_progress")
+              .map((it) => it?.text ?? it?.title ?? null)
+          : null,
+      };
+    } catch (err) {
+      parseError = String(err);
+    }
+    writeShadow({
+      ts: new Date().toISOString(),
+      sessionId: readSessionId(ctx),
+      toolCallId: readToolCallId(event),
+      rawInput: input,
+      shadow,
+      parseError,
     });
   };
 
@@ -664,6 +740,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
 
   pi.on("tool_execution_start", (event: unknown, ctx: ExtensionContext) => recordToolStart(event, ctx));
   pi.on("tool_call", (event: unknown, ctx: ExtensionContext) => recordToolStart(event, ctx));
+  pi.on("tool_call", (event: unknown, ctx: ExtensionContext) => recordTodoShadow(event, ctx));
   pi.on("tool_result", (event: unknown, ctx: ExtensionContext) => recordToolEnd(event, ctx));
   pi.on("tool_execution_end", (event: unknown, ctx: ExtensionContext) => recordToolEnd(event, ctx));
 
@@ -683,7 +760,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     state.lastEndMs = now;
     inflightTools.clear();
     completedToolIds.clear();
-    persistState();
+    flushPersist();
     if (
       state.anchorEnabled &&
       state.turnCount > 0 &&
