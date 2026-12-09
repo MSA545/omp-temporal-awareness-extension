@@ -13,14 +13,14 @@ Everything is append-only. The system prompt is never modified and earlier turns
 1. **One-time calibration note** (hidden `custom_message`, `display: false`) sent once when enabled (and re-sent after compaction). It explains the tag format and tells the model to estimate tasks in agent execution time instead of human sprints. Turning the harness off appends a matching disabled notice so the model stops expecting tags.
 2. **Per-turn header** prepended to each normal user prompt:
    ```text
-   [T+12:08 | Δt=+5m13s | turn=3 | clock=06:52]
+   [T+12:08 | Δt=+5m13s | work=2m40s | turn=3 | clock=06:52]
    your actual prompt here
    ```
    Slash commands (`/temporal ...`, etc.) and already-tagged prompts are skipped.
 3. **Periodic anchor** (hidden `custom_message`, every 6 turns by default, toggleable) appended after `agent_end` to counter attention dilution in long contexts:
    ```text
    [TEMPORAL ANCHOR #2 | turn=12 | session_elapsed=18m40s | clock=07:10]
-   tools_total=19 (avg=1.4s, slowest=bash 9.2s) | recent: read(4ms), edit(11ms), bash(3.8s)
+  tools_total=19 (avg=1.4s, slowest=bash 9.2s, errors=2, streak=1) | recent: read(4ms), edit(11ms), bash(3.8s)
    ```
 4. **Tool timing & status bar** (`⏱ T+12:08 · t3 · 9 tools · A:6`). Every tool call is timed (`tool_execution_start`/`tool_call` to `tool_result`/`tool_execution_end`, deduped by `toolCallId`) and logged locally without adding per-tool tokens to the prompt.
 
@@ -51,6 +51,8 @@ omp install ./omp-temporal-awareness-extension
 - Custom dir: `$PI_CODING_AGENT_DIR/extensions/temporal-harness.ts`
 
 Since it's opt-in, start a session with `omp --temporal` or run `/temporal on` inside an active session.
+
+Pick ONE install method only — using `-e ./folder` AND copying the file into extensions at the same time loads the extension twice (doubled calibration/anchor injection).
 
 ## Commands & flags
 

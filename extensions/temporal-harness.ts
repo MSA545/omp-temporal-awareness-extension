@@ -3,7 +3,8 @@
 // Opt-in by default to avoid mutating unrelated sessions: enable with `/temporal on` or `--temporal`.
 // Commands: /temporal [on|off|status|anchor [on|off|now]|interval <N>|reset]
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -18,10 +19,11 @@ const MAX_INFLIGHT_TOOLS = 128;
 
 const CALIBRATION_BLOCK = [
   "TEMPORAL HARNESS ACTIVE (Layer 2 — Append-Only Telemetry).",
-  "- Each user turn is prefixed with [T+elapsed | Δt=gap | turn=N | clock=HH:MM]. Earlier turns are immutable; do not rewrite them.",
+  "- Each user turn is prefixed with [T+elapsed | Δt=gap | work=prevTurn | turn=N | clock=HH:MM]. Earlier turns are immutable; do not rewrite them.",
   "- Periodic [TEMPORAL ANCHOR ...] messages appear between turns (every N turns or on manual trigger) summarizing session elapsed time and recent tool runtimes to counter long-context attention dilution.",
   "- AI-Era Duration Calibration: estimate tasks in actual agent execution time (seconds/minutes of tool calls & edits), NEVER pre-AI human sprint scales (days/weeks/months) unless explicitly asked for human team estimates.",
   "- Use the turn elapsed/gap headers and periodic anchor summaries to notice large Δt gaps, flag stale assumptions, and avoid multi-turn loops.",
+  "- Δt is the idle gap since the previous turn ended; work= is how long the previous turn actually took (aborted if it never ended). session_elapsed in anchors is wall-clock time including idle — NOT active working time; never mimic smooth progress over an aborted or huge-gap turn.",
 ].join("\n");
 
 const DISABLED_NOTICE =
@@ -36,24 +38,23 @@ interface ToolSample {
 
 interface PersistedState {
   enabled: boolean;
+  calibrated: boolean;
   anchorEnabled: boolean;
   anchorInterval: number;
   sessionStartMs: number;
   lastTurnMs: number | null;
+  lastEndMs: number | null;
+  totalErrors: number;
+  errorStreak: number;
   turnCount: number;
   lastAnchorTurn: number;
   totalToolCalls: number;
   totalToolMs: number;
+  timedToolCalls: number;
   slowestToolName: string | null;
   slowestToolMs: number;
   anchorCount: number;
   recentTools: ToolSample[];
-}
-
-interface ContextMessageLike {
-  role?: string;
-  type?: string;
-  customType?: string;
 }
 
 interface SessionEntryLike {
@@ -71,12 +72,6 @@ interface SessionManagerLike {
   getSessionId?: () => string | undefined;
   getHeader?: () => SessionHeaderLike | undefined;
   getEntries?: () => readonly SessionEntryLike[] | Promise<readonly SessionEntryLike[]>;
-  buildSessionContext?: () =>
-    | { messages?: readonly ContextMessageLike[] }
-    | Promise<{ messages?: readonly ContextMessageLike[] }>;
-  buildContextEntries?: () =>
-    | readonly ContextMessageLike[]
-    | Promise<readonly ContextMessageLike[]>;
 }
 
 interface UiThemeLike {
@@ -179,19 +174,28 @@ function formatLocalHHMM(nowMs: number): string {
 function createFreshState(nowMs: number, enabled = false): PersistedState {
   return {
     enabled,
+    calibrated: false,
     anchorEnabled: true,
     anchorInterval: DEFAULT_ANCHOR_INTERVAL,
     sessionStartMs: nowMs,
     lastTurnMs: null,
+    lastEndMs: null,
+    totalErrors: 0,
+    errorStreak: 0,
     turnCount: 0,
     lastAnchorTurn: 0,
     totalToolCalls: 0,
     totalToolMs: 0,
+    timedToolCalls: 0,
     slowestToolName: null,
     slowestToolMs: 0,
     anchorCount: 0,
     recentTools: [],
   };
+}
+
+function cloneToolSamples(tools: ToolSample[]): ToolSample[] {
+  return tools.map((t) => ({ ...t }));
 }
 
 function isSubagentContext(ctx: ExtensionContext | undefined): boolean {
@@ -216,39 +220,6 @@ function formatModelName(model: ModelLike | string | undefined, fallback: string
   return fallback;
 }
 
-async function getContextMessages(
-  sessionManager: SessionManagerLike | undefined,
-): Promise<readonly ContextMessageLike[]> {
-  if (!sessionManager || typeof sessionManager !== "object") return [];
-  try {
-    if (typeof sessionManager.buildSessionContext === "function") {
-      const res = await sessionManager.buildSessionContext();
-      return Array.isArray(res?.messages) ? res.messages : [];
-    }
-    if (typeof sessionManager.buildContextEntries === "function") {
-      const entries = await sessionManager.buildContextEntries();
-      return Array.isArray(entries) ? entries : [];
-    }
-  } catch {
-    // Advisory inspection only.
-  }
-  return [];
-}
-
-async function isCalibrationActiveInContext(ctx: ExtensionContext): Promise<boolean> {
-  const messages = await getContextMessages(ctx?.sessionManager);
-  let active = false;
-  for (const msg of messages) {
-    if (msg?.role !== "custom" && msg?.type !== "custom_message") continue;
-    if (msg?.customType === CALIBRATION_MESSAGE_TYPE) {
-      active = true;
-    } else if (msg?.customType === DISABLED_MESSAGE_TYPE) {
-      active = false;
-    }
-  }
-  return active;
-}
-
 async function loadSavedState(ctx: ExtensionContext): Promise<Partial<PersistedState> | null> {
   const sm = ctx?.sessionManager;
   if (!sm || typeof sm.getEntries !== "function") return null;
@@ -266,20 +237,34 @@ async function loadSavedState(ctx: ExtensionContext): Promise<Partial<PersistedS
         return entry.data as Partial<PersistedState>;
       }
     }
-  } catch {
-    // Fallback to fresh state.
+  } catch (err) {
+    traceError("loadSavedState", err);
   }
   return null;
 }
 
+let traceDirReady = false;
+
 function writeTrace(record: Record<string, unknown>): void {
   try {
     const filePath = getTracePath();
-    mkdirSync(dirname(filePath), { recursive: true });
-    appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+    if (!traceDirReady) {
+      mkdirSync(dirname(filePath), { recursive: true });
+      traceDirReady = true;
+    }
+    void appendFile(filePath, `${JSON.stringify(record)}\n`, "utf8").catch(() => {});
   } catch {
     // Telemetry logging must never interrupt an agent turn.
   }
+}
+
+function traceError(where: string, err: unknown): void {
+  writeTrace({
+    ts: new Date().toISOString(),
+    event: "error",
+    where,
+    message: err instanceof Error ? err.message : String(err),
+  });
 }
 
 function readToolCallId(event: ToolEvent | undefined): string | null {
@@ -307,10 +292,13 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   const persistState = (): void => {
     try {
       if (typeof pi.appendEntry === "function") {
-        pi.appendEntry(STATE_ENTRY_TYPE, { ...state });
+        pi.appendEntry(STATE_ENTRY_TYPE, {
+          ...state,
+          recentTools: cloneToolSamples(state.recentTools),
+        });
       }
-    } catch {
-      // Ignore if session not ready.
+    } catch (err) {
+      traceError("persistState", err);
     }
   };
 
@@ -335,8 +323,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
 
   const syncCalibrationContext = async (ctx: ExtensionContext): Promise<void> => {
     if (isSubagentContext(ctx)) return;
-    const active = await isCalibrationActiveInContext(ctx);
-    if (state.enabled && !active) {
+    if (state.enabled && !state.calibrated) {
       try {
         pi.sendMessage(
           {
@@ -346,12 +333,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           },
           { triggerTurn: false },
         );
-      } catch {
-        // Ignore if sendMessage unavailable during early boot; retried on input.
+        state.calibrated = true;
+        persistState();
+      } catch (err) {
+        traceError("syncCalibrationContext:calibrate", err);
       }
       return;
     }
-    if (!state.enabled && active) {
+    if (!state.enabled && state.calibrated) {
       try {
         pi.sendMessage(
           {
@@ -361,8 +350,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           },
           { triggerTurn: false },
         );
-      } catch {
-        // Ignore if sendMessage unavailable.
+        state.calibrated = false;
+        persistState();
+      } catch (err) {
+        traceError("syncCalibrationContext:disable", err);
       }
     }
   };
@@ -371,7 +362,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     const now = Date.now();
     const elapsed = formatDuration(now - state.sessionStartMs);
     const avgMs =
-      state.totalToolCalls > 0 ? Math.round(state.totalToolMs / state.totalToolCalls) : 0;
+      state.timedToolCalls > 0 ? Math.round(state.totalToolMs / state.timedToolCalls) : 0;
     const slowest =
       state.slowestToolName !== null
         ? `${state.slowestToolName} ${formatDuration(state.slowestToolMs)}`
@@ -389,7 +380,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     }
     const content = [
       `[TEMPORAL ANCHOR #${state.anchorCount} | turn=${state.turnCount} | session_elapsed=${elapsed} | clock=${formatLocalHHMM(now)}]`,
-      `tools_total=${state.totalToolCalls} (avg=${formatDuration(avgMs)}, slowest=${slowest}) | recent: ${recent}`,
+      `tools_total=${state.totalToolCalls} (avg=${formatDuration(avgMs)}, slowest=${slowest}, errors=${state.totalErrors}, streak=${state.errorStreak}) | recent: ${recent}`,
     ].join("\n");
 
     try {
@@ -401,8 +392,8 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         },
         { triggerTurn: false },
       );
-    } catch {
-      // Ignore if sendMessage unavailable.
+    } catch (err) {
+      traceError("emitAnchor:sendMessage", err);
     }
 
     writeTrace({
@@ -423,22 +414,22 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   };
 
   const restoreSession = async (ctx: ExtensionContext): Promise<void> => {
-    if (isSubagentContext(ctx)) {
-      state = createFreshState(Date.now(), false);
-      return;
-    }
+    if (isSubagentContext(ctx)) return;
     const now = Date.now();
     inflightTools.clear();
     completedToolIds.clear();
     activeModel = formatModelName(ctx?.model, activeModel);
     const saved = await loadSavedState(ctx);
     const flagOn = typeof pi.getFlag === "function" && pi.getFlag("temporal") === true;
-    const enabled = saved?.enabled ?? flagOn;
+    const enabled = flagOn || (saved?.enabled ?? false);
     state = {
       ...createFreshState(now, enabled),
       ...(saved ?? {}),
       enabled,
     };
+    state.recentTools = cloneToolSamples(state.recentTools);
+    if (!Number.isFinite(state.anchorInterval)) state.anchorInterval = DEFAULT_ANCHOR_INTERVAL;
+    state.anchorInterval = Math.min(100, Math.max(1, Math.round(state.anchorInterval)));
     updateStatus(ctx);
     await syncCalibrationContext(ctx);
   };
@@ -447,7 +438,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     if (!state.enabled || isSubagentContext(ctx)) return;
     const event = (rawEvent ?? {}) as ToolEvent;
     const id = readToolCallId(event);
-    if (!id || inflightTools.has(id)) return;
+    if (!id) return;
     if (inflightTools.size >= MAX_INFLIGHT_TOOLS) {
       const oldest = inflightTools.keys().next().value;
       if (oldest !== undefined) inflightTools.delete(oldest);
@@ -478,9 +469,18 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     const name = tracked?.name ?? String(event.toolName ?? event.name ?? "tool");
     const durationMs = tracked ? Math.max(0, now - tracked.startMs) : 0;
     const ok = !(event.isError || event.error);
+    if (ok) {
+      state.errorStreak = 0;
+    } else {
+      state.totalErrors += 1;
+      state.errorStreak += 1;
+    }
 
     state.totalToolCalls += 1;
-    state.totalToolMs += durationMs;
+    if (tracked) {
+      state.totalToolMs += durationMs;
+      state.timedToolCalls += 1;
+    }
     if (tracked && (state.slowestToolName === null || durationMs > state.slowestToolMs)) {
       state.slowestToolMs = durationMs;
       state.slowestToolName = name;
@@ -521,6 +521,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         const sub = parts[0] || "status";
 
         if (sub === "on") {
+          if (state.turnCount === 0 && state.totalToolCalls === 0) {
+            state.sessionStartMs = Date.now();
+            state.lastTurnMs = null;
+          }
           state.enabled = true;
           activeModel = formatModelName(ctx?.model, activeModel);
           persistState();
@@ -539,6 +543,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         }
         if (sub === "anchor") {
           const mode = parts[1] || "now";
+          if (mode !== "on" && mode !== "off" && mode !== "now") {
+            ctx?.ui?.notify?.("Usage: /temporal anchor [on|off|now]", "warning");
+            return;
+          }
+          if (mode === "now" && !state.enabled) {
+            ctx?.ui?.notify?.("Temporal harness is OFF; manual anchors need /temporal on first", "warning");
+            return;
+          }
           if (mode === "on") {
             state.anchorEnabled = true;
             persistState();
@@ -581,12 +593,16 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
 
         const elapsed = formatDuration(Date.now() - state.sessionStartMs);
         const avgMs =
-          state.totalToolCalls > 0 ? Math.round(state.totalToolMs / state.totalToolCalls) : 0;
+          state.timedToolCalls > 0 ? Math.round(state.totalToolMs / state.timedToolCalls) : 0;
         const summary = [
           `Temporal Harness: ${state.enabled ? "ON" : "OFF"} | Anchors: ${state.anchorEnabled ? `ON (every ${state.anchorInterval} turns)` : "OFF"}`,
           `Elapsed: ${elapsed} | Turns: ${state.turnCount} | Tools: ${state.totalToolCalls} (avg ${formatDuration(avgMs)}) | Anchors sent: ${state.anchorCount}`,
           `Traces: ${getTracePath()}`,
         ].join("\n");
+        if (!["", "on", "off", "anchor", "interval", "reset"].includes(sub)) {
+          ctx?.ui?.notify?.("Usage: /temporal [on|off|status|anchor [on|off|now]|interval <N>|reset]", "warning");
+          return;
+        }
         ctx?.ui?.notify?.(summary, "info");
       },
     });
@@ -597,7 +613,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     const event = (rawEvent ?? {}) as InputEvent;
     const raw = typeof event.text === "string" ? event.text : "";
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith("/")) {
+    if (!trimmed || /^\/[a-z0-9_-]+(?:\s|$)/i.test(trimmed)) {
       return { action: "continue" };
     }
     if (/^\[T\+[\d:]+\s*\|/.test(trimmed)) {
@@ -607,13 +623,24 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     await syncCalibrationContext(ctx);
 
     const now = Date.now();
+    activeModel = formatModelName(ctx?.model, activeModel);
     const elapsedMs = Math.max(0, now - state.sessionStartMs);
-    const deltaMs = state.lastTurnMs === null ? 0 : Math.max(0, now - state.lastTurnMs);
+    const prevInputMs = state.lastTurnMs;
+    const idleBaseMs = state.lastEndMs ?? prevInputMs;
+    const deltaMs = idleBaseMs === null ? 0 : Math.max(0, now - idleBaseMs);
+    if (idleBaseMs !== null && now - idleBaseMs < 0) {
+      writeTrace({ ts: new Date(now).toISOString(), event: "clock_skew", rawGapMs: now - idleBaseMs });
+    }
+    const workMs =
+      prevInputMs !== null && state.lastEndMs !== null && state.lastEndMs >= prevInputMs
+        ? state.lastEndMs - prevInputMs
+        : null;
     state.turnCount += 1;
     state.lastTurnMs = now;
 
-    const deltaLabel = state.turnCount === 1 ? "start" : `+${formatDuration(deltaMs)}`;
-    const header = `[T+${formatClockHMS(elapsedMs)} | Δt=${deltaLabel} | turn=${state.turnCount} | clock=${formatLocalHHMM(now)}]`;
+    const deltaLabel = prevInputMs === null ? "start" : `+${formatDuration(deltaMs)}`;
+    const workLabel = prevInputMs === null ? "start" : workMs === null ? "aborted" : formatDuration(workMs);
+    const header = `[T+${formatClockHMS(elapsedMs)} | Δt=${deltaLabel} | work=${workLabel} | turn=${state.turnCount} | clock=${formatLocalHHMM(now)}]`;
 
     writeTrace({
       ts: new Date(now).toISOString(),
@@ -623,6 +650,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       turn: state.turnCount,
       elapsedMs,
       deltaMs,
+      workMs,
       charLen: raw.length,
     });
     persistState();
@@ -640,13 +668,27 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   pi.on("tool_execution_end", (event: unknown, ctx: ExtensionContext) => recordToolEnd(event, ctx));
 
   pi.on("agent_end", (_event: unknown, ctx: ExtensionContext) => {
-    if (!state.enabled || isSubagentContext(ctx)) return;
+    if (isSubagentContext(ctx)) return;
+    const now = Date.now();
+    writeTrace({
+      ts: new Date(now).toISOString(),
+      event: "agent_end",
+      enabled: state.enabled,
+      sessionId: readSessionId(ctx),
+      model: activeModel,
+      turn: state.turnCount,
+      elapsedMs: now - state.sessionStartMs,
+    });
+    if (!state.enabled) return;
+    state.lastEndMs = now;
+    inflightTools.clear();
+    completedToolIds.clear();
     persistState();
     if (
       state.anchorEnabled &&
       state.turnCount > 0 &&
       state.turnCount !== state.lastAnchorTurn &&
-      state.turnCount % state.anchorInterval === 0
+      state.turnCount - state.lastAnchorTurn >= state.anchorInterval
     ) {
       emitAnchor(ctx, "periodic");
     } else {
@@ -674,6 +716,8 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   });
   pi.on("session_compact", async (_event: unknown, ctx: ExtensionContext) => {
     if (isSubagentContext(ctx)) return;
+    state.calibrated = false;
+    persistState();
     await syncCalibrationContext(ctx);
     updateStatus(ctx);
   });
