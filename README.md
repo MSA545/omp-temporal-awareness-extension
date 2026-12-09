@@ -80,9 +80,29 @@ This is a POC, not a proven win. If you're trying it out, compare it against nor
 
 "No noticeable difference" is a valid result too.
 
-## Measured: cache impact (2026-12-09)
+## Measured: cache impact
 
-The "cached_tokens stays flat" question above was answered with a direct A/B against a local llama.cpp server (Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 1 slot): 6 sequential append-only requests per arm via `/completion`, reading `timings.cache_n` from the server. OFF = plain prompt growth; ON = every user turn prefixed with the harness header format.
+The "cached_tokens stays flat" question above was answered with a direct A/B measurement against a local llama.cpp server (Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 1 slot). This section documents exactly how it was measured, so you can repeat or challenge it.
+
+### Metrics used
+
+All metrics come from the server's own `timings` block in each `/completion` response — no client-side estimation:
+
+| Metric | Meaning | What it tells us |
+| :-- | :-- | :-- |
+| `timings.cache_n` | tokens served from the existing prefix cache | the health signal: high + growing = prefix reuse intact |
+| `timings.prompt_n` | tokens actually re-evaluated this request | the cost signal: should be only the newly appended tail |
+| `timings.prompt_ms` | wall time of prompt evaluation | latency confirmation of the two above |
+
+### How it was measured
+
+1. Two arms, 6 sequential requests each, one after the other (never parallel — the server has 1 slot, and parallel requests would poison the timing).
+2. Each request's prompt = a static base preamble + turn pairs (User/Assistant lines), growing by one pair per request — exactly how a real session's context grows.
+3. **OFF arm**: plain turn text. **ON arm**: every User line prefixed with the harness header format (`[T+... | Δt=... | work=... | turn=N | clock=...]`), each header a fixed string frozen at "injection time" — mirroring how the real extension injects once and never rewrites earlier turns.
+4. Generation isolated: `n_predict=1`, `temperature=0`, so measured time is prompt-eval only, not decoding.
+5. Per request, read `cache_n` / `prompt_n` / `prompt_ms` straight from the response JSON.
+
+### Results
 
 | req | OFF cached | ON cached | OFF prompt_ms | ON prompt_ms |
 | :-- | :-- | :-- | :-- | :-- |
@@ -91,8 +111,13 @@ The "cached_tokens stays flat" question above was answered with a direct A/B aga
 | 4 | 180 | 280 | 95 | 107 |
 | 6 | 292 | 460 | 98 | 118 |
 
-Identical pattern in both arms: cached tokens accumulate with the growing prefix, `prompt_ms` stays flat. If the header injection broke prefix reuse, the ON arm would show `cached=0` every request and rising `prompt_ms` — it doesn't. **Verdict: append-only injection is cache-safe; the design claim holds.**
+### How to read it (the failure case)
 
-Two honest caveats:
+Request 1 has `cache_n=0` in both arms — nothing cached yet, expected. From request 2 on, `cache_n` must accumulate with the growing prefix: request k reuses everything the server already holds and only evaluates the new tail. If header injection broke prefix reuse, the ON arm would show `cache_n=0` on every request and `prompt_ms` climbing with context length. It doesn't — both arms track each other within noise.
+
+**Verdict: append-only injection is cache-safe; the design claim holds.**
+
+### Caveats
+
 - Measured at the raw HTTP layer (the right layer — caching works on the token prefix, not the harness). The OMP-level `-p` mode doesn't fire the `input` event, so Layer-2 telemetry only covers interactive/RPC sessions.
 - Single server, single slot, small prompts. A different backend or a much longer context could behave differently; re-measure if in doubt.
