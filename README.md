@@ -79,3 +79,20 @@ This is a POC, not a proven win. If you're trying it out, compare it against nor
 - Does `cached_tokens` / prompt-eval latency stay flat across turns?
 
 "No noticeable difference" is a valid result too.
+
+## Measured: cache impact (2026-12-09)
+
+The "cached_tokens stays flat" question above was answered with a direct A/B against a local llama.cpp server (Qwen4-35B-A3B-GSQ-RCO-IQ3_S, 1 slot): 6 sequential append-only requests per arm via `/completion`, reading `timings.cache_n` from the server. OFF = plain prompt growth; ON = every user turn prefixed with the harness header format.
+
+| req | OFF cached | ON cached | OFF prompt_ms | ON prompt_ms |
+| :-- | :-- | :-- | :-- | :-- |
+| 1 | 0 | 0 | 174 | 135 |
+| 2 | 68 | 101 | 94 | 103 |
+| 4 | 180 | 280 | 95 | 107 |
+| 6 | 292 | 460 | 98 | 118 |
+
+Identical pattern in both arms: cached tokens accumulate with the growing prefix, `prompt_ms` stays flat. If the header injection broke prefix reuse, the ON arm would show `cached=0` every request and rising `prompt_ms` — it doesn't. **Verdict: append-only injection is cache-safe; the design claim holds.**
+
+Two honest caveats:
+- Measured at the raw HTTP layer (the right layer — caching works on the token prefix, not the harness). The OMP-level `-p` mode doesn't fire the `input` event, so Layer-2 telemetry only covers interactive/RPC sessions.
+- Single server, single slot, small prompts. A different backend or a much longer context could behave differently; re-measure if in doubt.
