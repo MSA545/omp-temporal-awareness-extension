@@ -55,6 +55,13 @@ interface PersistedState {
   slowestToolMs: number;
   anchorCount: number;
   recentTools: ToolSample[];
+  taskEnabled: boolean;
+  workAccumMs: number;
+  taskName: string | null;
+  taskTotal: number;
+  taskCur: number;
+  taskInProgress: string | null;
+  taskStartWorkMs: number;
 }
 
 interface SessionEntryLike {
@@ -191,6 +198,13 @@ function createFreshState(nowMs: number, enabled = false): PersistedState {
     slowestToolMs: 0,
     anchorCount: 0,
     recentTools: [],
+    taskEnabled: false,
+    workAccumMs: 0,
+    taskName: null,
+    taskTotal: 0,
+    taskCur: 0,
+    taskInProgress: null,
+    taskStartWorkMs: 0,
   };
 }
 
@@ -419,9 +433,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     if (reason === "periodic") {
       state.lastAnchorTurn = state.turnCount;
     }
+    const taskLine =
+      state.taskEnabled && state.taskName !== null
+        ? `TASK: ${state.taskName} | elapsed=${formatDuration(Math.max(0, state.workAccumMs - state.taskStartWorkMs))} | phase=${state.taskCur}/${state.taskTotal} | in_progress="${state.taskInProgress ?? "-"}"`
+        : null;
     const content = [
       `[TEMPORAL ANCHOR #${state.anchorCount} | turn=${state.turnCount} | session_elapsed=${elapsed} | clock=${formatLocalHHMM(now)}]`,
       `tools_total=${state.totalToolCalls} (avg=${formatDuration(avgMs)}, slowest=${slowest}, errors=${state.totalErrors}, streak=${state.errorStreak}) | recent: ${recent}`,
+      ...(taskLine !== null ? [taskLine] : []),
     ].join("\n");
 
     try {
@@ -514,6 +533,28 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       };
     } catch (err) {
       parseError = String(err);
+    }
+    // Phase 1: task shadow for the anchor TASK line (defensive; raw shapes stay in the Phase 0 log).
+    try {
+      const parsed = (typeof input === "string" ? JSON.parse(input) : input) as Record<string, unknown> | null;
+      if (parsed && typeof parsed === "object") {
+        const op = String(parsed.op ?? "");
+        if (op === "init") {
+          const items = Array.isArray(parsed.items) ? parsed.items : [];
+          state.taskName = typeof parsed.task === "string" ? parsed.task : null;
+          state.taskTotal = items.length;
+          state.taskCur = items.length > 0 ? 1 : 0;
+          state.taskInProgress = typeof items[0] === "string" ? items[0] : null;
+          state.taskStartWorkMs = state.workAccumMs;
+        } else if (op === "start") {
+          const idx = Number(parsed.index ?? parsed.phase ?? -1);
+          if (idx >= 1 && idx <= state.taskTotal) state.taskCur = idx;
+          const label = parsed.item ?? parsed.text ?? parsed.title;
+          if (typeof label === "string" && label.length > 0) state.taskInProgress = label;
+        }
+      }
+    } catch {
+      // Task shadow is best-effort; parse failures are already logged by Phase 0.
     }
     writeShadow({
       ts: new Date().toISOString(),
@@ -645,6 +686,18 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           ctx?.ui?.notify?.(`Injected: ${content.split("\n")[0]}`, "info");
           return;
         }
+        if (sub === "task") {
+          const mode = parts[1] || "on";
+          if (mode !== "on" && mode !== "off") {
+            ctx?.ui?.notify?.("Usage: /temporal task [on|off]", "warning");
+            return;
+          }
+          state.taskEnabled = mode === "on";
+          persistState();
+          updateStatus(ctx);
+          ctx?.ui?.notify?.(`Task timer ${mode === "on" ? "enabled" : "disabled"}`, "info");
+          return;
+        }
         if (sub === "interval") {
           const n = Number.parseInt(parts[1] || "", 10);
           if (!Number.isFinite(n) || n < 1 || n > 100) {
@@ -675,8 +728,8 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           `Elapsed: ${elapsed} | Turns: ${state.turnCount} | Tools: ${state.totalToolCalls} (avg ${formatDuration(avgMs)}) | Anchors sent: ${state.anchorCount}`,
           `Traces: ${getTracePath()}`,
         ].join("\n");
-        if (!["", "on", "off", "anchor", "interval", "reset"].includes(sub)) {
-          ctx?.ui?.notify?.("Usage: /temporal [on|off|status|anchor [on|off|now]|interval <N>|reset]", "warning");
+        if (!["", "on", "off", "anchor", "interval", "reset", "task"].includes(sub)) {
+          ctx?.ui?.notify?.("Usage: /temporal [on|off|status|anchor [on|off|now]|interval <N>|reset|task [on|off]]", "warning");
           return;
         }
         ctx?.ui?.notify?.(summary, "info");
@@ -711,6 +764,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       prevInputMs !== null && state.lastEndMs !== null && state.lastEndMs >= prevInputMs
         ? state.lastEndMs - prevInputMs
         : null;
+    if (workMs !== null) state.workAccumMs += workMs;
     state.turnCount += 1;
     state.lastTurnMs = now;
 
