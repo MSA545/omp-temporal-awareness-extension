@@ -3,7 +3,7 @@
 // Opt-in by default to avoid mutating unrelated sessions: enable with `/temporal on` or `--temporal`.
 // Commands: /temporal [on|off|status|anchor [on|off|now]|interval <N>|reset]
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, renameSync, statSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -257,14 +257,18 @@ async function loadSavedState(ctx: ExtensionContext): Promise<Partial<PersistedS
   return null;
 }
 
-let traceDirReady = false;
+const MAX_JSONL_BYTES = 2 * 1024 * 1024;
 
-function writeTrace(record: Record<string, unknown>): void {
+function appendJsonl(filePath: string, record: Record<string, unknown>, dirReady: { v: boolean }): void {
   try {
-    const filePath = getTracePath();
-    if (!traceDirReady) {
+    if (!dirReady.v) {
       mkdirSync(dirname(filePath), { recursive: true });
-      traceDirReady = true;
+      dirReady.v = true;
+    }
+    try {
+      if (statSync(filePath).size > MAX_JSONL_BYTES) renameSync(filePath, `${filePath}.1`);
+    } catch {
+      // File not created yet: nothing to rotate.
     }
     void appendFile(filePath, `${JSON.stringify(record)}\n`, "utf8").catch(() => {});
   } catch {
@@ -272,20 +276,16 @@ function writeTrace(record: Record<string, unknown>): void {
   }
 }
 
-let shadowDirReady = false;
+let traceDirReady = { v: false };
+let shadowDirReady = { v: false };
+
+function writeTrace(record: Record<string, unknown>): void {
+  appendJsonl(getTracePath(), record, traceDirReady);
+}
 
 function writeShadow(record: Record<string, unknown>): void {
-  try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".omp", "agent");
-    const filePath = join(agentDir, "temporal-harness", "todo-shadow.jsonl");
-    if (!shadowDirReady) {
-      mkdirSync(dirname(filePath), { recursive: true });
-      shadowDirReady = true;
-    }
-    void appendFile(filePath, `${JSON.stringify(record)}\n`, "utf8").catch(() => {});
-  } catch {
-    // Phase 0 telemetry must never interrupt an agent turn.
-  }
+  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".omp", "agent");
+  appendJsonl(join(agentDir, "temporal-harness", "todo-shadow.jsonl"), record, shadowDirReady);
 }
 
 function traceError(where: string, err: unknown): void {
@@ -318,6 +318,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   const inflightTools = new Map<string, { name: string; startMs: number }>();
   const completedToolIds = new Set<string>();
   let activeModel = "unknown";
+  let offTurns = 0;
+  let offToolCalls = 0;
+  let offErrors = 0;
+  const offCompletedIds = new Set<string>();
 
   let persistTimer: NodeJS.Timeout | null = null;
   let persistPending = false;
@@ -520,41 +524,37 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     const input = loose.input ?? loose.args ?? loose.arguments ?? null;
     let shadow: Record<string, unknown> | null = null;
     let parseError: string | null = null;
+    let parsed: Record<string, unknown> | null = null;
     try {
-      const inp = (typeof input === "string" ? JSON.parse(input) : input) as Record<string, unknown> | null;
+      parsed = (typeof input === "string" ? JSON.parse(input) : input) as Record<string, unknown> | null;
+    } catch (err) {
+      parseError = String(err);
+    }
+    if (parsed && typeof parsed === "object") {
       shadow = {
-        op: inp?.op ?? null,
-        task: inp?.task ?? null,
-        inProgress: Array.isArray(inp?.items)
-          ? (inp.items as Array<Record<string, unknown>>)
+        op: parsed.op ?? null,
+        task: parsed.task ?? null,
+        inProgress: Array.isArray(parsed.items)
+          ? (parsed.items as Array<Record<string, unknown>>)
               .filter((it) => it?.status === "in_progress")
               .map((it) => it?.text ?? it?.title ?? null)
           : null,
       };
-    } catch (err) {
-      parseError = String(err);
-    }
-    // Phase 1: task shadow for the anchor TASK line (defensive; raw shapes stay in the Phase 0 log).
-    try {
-      const parsed = (typeof input === "string" ? JSON.parse(input) : input) as Record<string, unknown> | null;
-      if (parsed && typeof parsed === "object") {
-        const op = String(parsed.op ?? "");
-        if (op === "init") {
-          const items = Array.isArray(parsed.items) ? parsed.items : [];
-          state.taskName = typeof parsed.task === "string" ? parsed.task : null;
-          state.taskTotal = items.length;
-          state.taskCur = items.length > 0 ? 1 : 0;
-          state.taskInProgress = typeof items[0] === "string" ? items[0] : null;
-          state.taskStartWorkMs = state.workAccumMs;
-        } else if (op === "start") {
-          const idx = Number(parsed.index ?? parsed.phase ?? -1);
-          if (idx >= 1 && idx <= state.taskTotal) state.taskCur = idx;
-          const label = parsed.item ?? parsed.text ?? parsed.title;
-          if (typeof label === "string" && label.length > 0) state.taskInProgress = label;
-        }
+      // Phase 1: task shadow for the anchor TASK line (defensive; raw shapes stay in the Phase 0 log).
+      const op = String(parsed.op ?? "");
+      if (op === "init") {
+        const items = Array.isArray(parsed.items) ? parsed.items : [];
+        state.taskName = typeof parsed.task === "string" ? parsed.task : null;
+        state.taskTotal = items.length;
+        state.taskCur = items.length > 0 ? 1 : 0;
+        state.taskInProgress = typeof items[0] === "string" ? items[0] : null;
+        state.taskStartWorkMs = state.workAccumMs;
+      } else if (op === "start") {
+        const idx = Number(parsed.index ?? parsed.phase ?? -1);
+        if (idx >= 1 && idx <= state.taskTotal) state.taskCur = idx;
+        const label = parsed.item ?? parsed.text ?? parsed.title;
+        if (typeof label === "string" && label.length > 0) state.taskInProgress = label;
       }
-    } catch {
-      // Task shadow is best-effort; parse failures are already logged by Phase 0.
     }
     writeShadow({
       ts: new Date().toISOString(),
@@ -567,8 +567,23 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   };
 
   const recordToolEnd = (rawEvent: unknown, ctx: ExtensionContext): void => {
-    if (!state.enabled || isSubagentContext(ctx)) return;
+    if (isSubagentContext(ctx)) return;
     const event = (rawEvent ?? {}) as ToolEvent;
+    if (!state.enabled) {
+      // OFF baseline: deduped tool/error counts so A/B traces have a control side.
+      const id = readToolCallId(event);
+      if (id && offCompletedIds.has(id)) return;
+      if (id) {
+        if (offCompletedIds.size >= MAX_INFLIGHT_TOOLS) {
+          const oldest = offCompletedIds.values().next().value;
+          if (oldest !== undefined) offCompletedIds.delete(oldest);
+        }
+        offCompletedIds.add(id);
+      }
+      offToolCalls += 1;
+      if (event.isError || event.error) offErrors += 1;
+      return;
+    }
     const id = readToolCallId(event);
     if (id && completedToolIds.has(id)) return;
     if (id) {
@@ -641,6 +656,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           if (state.turnCount === 0 && state.totalToolCalls === 0) {
             state.sessionStartMs = Date.now();
             state.lastTurnMs = null;
+            state.lastEndMs = null;
           }
           state.enabled = true;
           activeModel = formatModelName(ctx?.model, activeModel);
@@ -712,6 +728,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         }
         if (sub === "reset") {
           state = createFreshState(Date.now(), state.enabled);
+          if (state.enabled) state.calibrated = true; // calibration block still in context: do not re-inject
           inflightTools.clear();
           completedToolIds.clear();
           persistState();
@@ -728,7 +745,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           `Elapsed: ${elapsed} | Turns: ${state.turnCount} | Tools: ${state.totalToolCalls} (avg ${formatDuration(avgMs)}) | Anchors sent: ${state.anchorCount}`,
           `Traces: ${getTracePath()}`,
         ].join("\n");
-        if (!["", "on", "off", "anchor", "interval", "reset", "task"].includes(sub)) {
+        if (!["status", "on", "off", "anchor", "interval", "reset", "task"].includes(sub)) {
           ctx?.ui?.notify?.("Usage: /temporal [on|off|status|anchor [on|off|now]|interval <N>|reset|task [on|off]]", "warning");
           return;
         }
@@ -738,7 +755,11 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   }
 
   pi.on("input", async (rawEvent: unknown, ctx: ExtensionContext) => {
-    if (!state.enabled || isSubagentContext(ctx)) return { action: "continue" };
+    if (isSubagentContext(ctx)) return { action: "continue" };
+    if (!state.enabled) {
+      offTurns += 1;
+      return { action: "continue" };
+    }
     const event = (rawEvent ?? {}) as InputEvent;
     const raw = typeof event.text === "string" ? event.text : "";
     const trimmed = raw.trim();
@@ -809,6 +830,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       model: activeModel,
       turn: state.turnCount,
       elapsedMs: now - state.sessionStartMs,
+      ...(state.enabled ? {} : { offTurns, offToolCalls, offErrors }),
     });
     if (!state.enabled) return;
     state.lastEndMs = now;
