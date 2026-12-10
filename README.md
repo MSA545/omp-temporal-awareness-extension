@@ -127,4 +127,4 @@ Request 1 has `cache_n=0` in both arms — nothing cached yet, expected. From re
 
 ---
 
-Licensed under the MIT license — see `package.json`.
+Licensed under the MIT license.
