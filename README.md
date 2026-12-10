@@ -66,7 +66,7 @@ Pick ONE install method only — using `-e ./folder` AND copying the file into e
 | `/temporal anchor on` / `off` | Enable or disable periodic anchors (useful for ablation) |
 | `/temporal interval <1..100>` | Set periodic anchor interval in turns (default `6`) |
 | `/temporal reset` | Reset counters for the current session |
-| `/temporal task [on|off]` | Toggle the task-timer `TASK:` line in anchors (default off) |
+| `/temporal task [on\|off]` | Toggle the task-timer `TASK:` line in anchors (default off) |
 
 Traces are appended as JSONL to:
 - `$PI_CODING_AGENT_DIR/temporal-harness/traces.jsonl` (if `PI_CODING_AGENT_DIR` is set)
@@ -124,3 +124,7 @@ Request 1 has `cache_n=0` in both arms — nothing cached yet, expected. From re
 - Measured at the raw HTTP layer (the right layer — caching works on the token prefix, not the harness). The OMP-level `-p` mode doesn't fire the `input` event, so Layer-2 telemetry only covers interactive/RPC sessions.
 - Single server, single slot, small prompts. A different backend or a much longer context could behave differently; re-measure if in doubt.
 - The raw-layer A/B above uses plain prompts: it does not carry `CALIBRATION_BLOCK` or `[TEMPORAL ANCHOR]` payloads. The stronger evidence layer is server-side cache similarity (`f_sim`) on real temporal-ON OMP sessions; cite that for production claims. Re-run this A/B only with a live local server.
+
+---
+
+Licensed under the MIT license — see `package.json`.
