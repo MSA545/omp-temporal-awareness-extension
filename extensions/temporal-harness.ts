@@ -33,7 +33,6 @@ interface ToolSample {
   name: string;
   durationMs: number;
   ok: boolean;
-  ts: number;
 }
 
 interface PersistedState {
@@ -617,7 +616,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       state.slowestToolMs = durationMs;
       state.slowestToolName = name;
     }
-    state.recentTools.push({ name, durationMs, ok, ts: now });
+    state.recentTools.push({ name, durationMs, ok });
     if (state.recentTools.length > MAX_RECENT_TOOLS) {
       state.recentTools.shift();
     }
@@ -814,9 +813,9 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   });
 
   pi.on("tool_execution_start", (event: unknown, ctx: ExtensionContext) => recordToolStart(event, ctx));
-  pi.on("tool_call", (event: unknown, ctx: ExtensionContext) => recordToolStart(event, ctx));
+
   pi.on("tool_call", (event: unknown, ctx: ExtensionContext) => recordTodoShadow(event, ctx));
-  pi.on("tool_result", (event: unknown, ctx: ExtensionContext) => recordToolEnd(event, ctx));
+
   pi.on("tool_execution_end", (event: unknown, ctx: ExtensionContext) => recordToolEnd(event, ctx));
 
   pi.on("agent_end", (_event: unknown, ctx: ExtensionContext) => {
