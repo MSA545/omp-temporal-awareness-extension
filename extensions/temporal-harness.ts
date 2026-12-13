@@ -371,10 +371,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         return false;
       }
     }
-    return true;
+    return false;
   };
 
-  const emitAnchor = (ctx: ExtensionContext, reason: "periodic" | "manual"): string => {
+  const emitAnchor = (ctx: ExtensionContext, reason: "periodic" | "manual"): string | null => {
     const now = Date.now();
     const elapsed = formatDuration(now - state.sessionStartMs);
     const avgMs =
@@ -390,12 +390,9 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
             .join(", ")
         : "none";
 
-    state.anchorCount += 1;
-    if (reason === "periodic") {
-      state.lastAnchorTurn = state.turnCount;
-    }
+    const nextCount = state.anchorCount + 1;
     const content = [
-      `[TEMPORAL ANCHOR #${state.anchorCount} | turn=${state.turnCount} | session_elapsed=${elapsed} | clock=${formatLocalHHMM(now)}]`,
+      `[TEMPORAL ANCHOR #${nextCount} | turn=${state.turnCount} | session_elapsed=${elapsed} | clock=${formatLocalHHMM(now)}]`,
       `tools_total=${state.totalToolCalls} (avg=${formatDuration(avgMs)}, slowest=${slowest}, errors=${state.totalErrors}, streak=${state.errorStreak}) | recent: ${recent}`,
     ].join("\n");
 
@@ -410,8 +407,13 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       );
     } catch (err) {
       traceError("emitAnchor:sendMessage", err);
+      return null;
     }
 
+    state.anchorCount = nextCount;
+    if (reason === "periodic") {
+      state.lastAnchorTurn = state.turnCount;
+    }
     writeTrace({
       ts: new Date(now).toISOString(),
       event: "anchor",
@@ -420,7 +422,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       model: activeModel,
       turn: state.turnCount,
       elapsedMs: Math.max(0, now - state.sessionStartMs),
-      anchorCount: state.anchorCount,
+      anchorCount: nextCount,
       totalToolCalls: state.totalToolCalls,
       avgToolMs: avgMs,
     });
@@ -534,7 +536,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("temporal", {
       description: "Control Temporal Harness POC (on|off|status|anchor [on|off|now]|interval <N>|reset)",
-      handler: async (args: string, ctx: ExtensionContext) => {
+      handler: (args: string, ctx: ExtensionContext) => {
         if (isSubagentContext(ctx)) return;
         const parts = (args || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
         const sub = parts[0] || "status";
@@ -584,6 +586,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
             return;
           }
           const content = emitAnchor(ctx, "manual");
+          if (content === null) {
+            ctx?.ui?.notify?.("Failed to inject anchor (sendMessage threw)", "warning");
+            return;
+          }
           ctx?.ui?.notify?.(`Injected: ${content.split("\n")[0]}`, "info");
           return;
         }

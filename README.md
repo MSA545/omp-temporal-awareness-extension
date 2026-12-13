@@ -4,9 +4,9 @@ An experimental Oh My Pi (`omp`) extension that gives an agent a working clock, 
 
 Most LLMs have no real feel for elapsed time during long sessions. They can't tell whether 10 seconds or 2 hours passed between turns, they lose track of how many tool retries they've burned through, and they still estimate coding work in pre-AI human timelines ("days/weeks") instead of minutes.
 
-This is a harness-level experiment (no weight changes, no context compaction). It is opt-in by default, so installing it won't touch your normal sessions unless you turn it on.
+This is a harness-level experiment (no weight changes, no context compaction). It is opt-in by default, so installing it won't inject anything into your prompts or session history unless you turn it on (it only logs minimal local OFF-baseline counts to `traces.jsonl`).
 
-Current release: **v0.9.2** — see the [releases tab](https://github.com/MSA545/omp-temporal-awareness-extension/releases) for per-version notes.
+See the [releases tab](https://github.com/MSA545/omp-temporal-awareness-extension/releases) for the latest build and per-version notes.
 
 ## What it actually injects
 
