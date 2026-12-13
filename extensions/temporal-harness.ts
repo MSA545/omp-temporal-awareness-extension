@@ -194,6 +194,7 @@ function createFreshState(nowMs: number, enabled = false): PersistedState {
 }
 
 function cloneToolSamples(tools: ToolSample[]): ToolSample[] {
+  if (!Array.isArray(tools)) return [];
   return tools.map((t) => ({ ...t }));
 }
 
@@ -244,11 +245,11 @@ async function loadSavedState(ctx: ExtensionContext): Promise<Partial<PersistedS
 
 const MAX_JSONL_BYTES = 2 * 1024 * 1024;
 
-function appendJsonl(filePath: string, record: Record<string, unknown>, dirReady: { v: boolean }): void {
+function appendJsonl(filePath: string, record: Record<string, unknown>): void {
   try {
-    if (!dirReady.v) {
+    if (!traceDirReady) {
       mkdirSync(dirname(filePath), { recursive: true });
-      dirReady.v = true;
+      traceDirReady = true;
     }
     try {
       if (statSync(filePath).size > MAX_JSONL_BYTES) renameSync(filePath, `${filePath}.1`);
@@ -261,10 +262,10 @@ function appendJsonl(filePath: string, record: Record<string, unknown>, dirReady
   }
 }
 
-let traceDirReady = { v: false };
+let traceDirReady = false;
 
 function writeTrace(record: Record<string, unknown>): void {
-  appendJsonl(getTracePath(), record, traceDirReady);
+  appendJsonl(getTracePath(), record);
 }
 
 function traceError(where: string, err: unknown): void {
@@ -313,7 +314,6 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     }
   };
 
-
   const updateStatus = (ctx: ExtensionContext): void => {
     try {
       if (isSubagentContext(ctx)) return;
@@ -333,7 +333,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     }
   };
 
-  const syncCalibrationContext = async (ctx: ExtensionContext): Promise<void> => {
+  const syncCalibrationContext = (ctx: ExtensionContext): void => {
     if (isSubagentContext(ctx)) return;
     if (state.enabled && !state.calibrated) {
       try {
@@ -415,7 +415,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       sessionId: readSessionId(ctx),
       model: activeModel,
       turn: state.turnCount,
-      elapsedMs: now - state.sessionStartMs,
+      elapsedMs: Math.max(0, now - state.sessionStartMs),
       anchorCount: state.anchorCount,
       totalToolCalls: state.totalToolCalls,
       avgToolMs: avgMs,
@@ -441,11 +441,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       ...(saved ?? {}),
       enabled,
     };
+    for (const key of Object.keys(state)) {
+      if (key.startsWith("task")) delete (state as Record<string, unknown>)[key];
+    }
     state.recentTools = cloneToolSamples(state.recentTools);
     if (!Number.isFinite(state.anchorInterval)) state.anchorInterval = DEFAULT_ANCHOR_INTERVAL;
     state.anchorInterval = Math.min(100, Math.max(1, Math.round(state.anchorInterval)));
     updateStatus(ctx);
-    await syncCalibrationContext(ctx);
+    syncCalibrationContext(ctx);
   };
 
   const recordToolStart = (rawEvent: unknown, ctx: ExtensionContext): void => {
@@ -540,16 +543,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           }
           state.enabled = true;
           activeModel = formatModelName(ctx?.model, activeModel);
-          persistState();
-          await syncCalibrationContext(ctx);
+          syncCalibrationContext(ctx);
           updateStatus(ctx);
           ctx?.ui?.notify?.("Temporal harness enabled", "info");
           return;
         }
         if (sub === "off") {
           state.enabled = false;
-          persistState();
-          await syncCalibrationContext(ctx);
+          syncCalibrationContext(ctx);
           updateStatus(ctx);
           ctx?.ui?.notify?.("Temporal harness disabled", "info");
           return;
@@ -597,10 +598,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         if (sub === "reset") {
           const anchorEnabled = state.anchorEnabled;
           const anchorInterval = state.anchorInterval;
+          const calibrated = state.calibrated;
           state = createFreshState(Date.now(), state.enabled);
           state.anchorEnabled = anchorEnabled;
           state.anchorInterval = anchorInterval;
-          if (state.enabled) state.calibrated = true; // calibration block still in context: do not re-inject
+          state.calibrated = calibrated && state.enabled;
+          offTurns = 0;
+          offToolCalls = 0;
+          offErrors = 0;
           inflightTools.clear();
           persistState();
           updateStatus(ctx);
@@ -625,7 +630,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     });
   }
 
-  pi.on("input", async (rawEvent: unknown, ctx: ExtensionContext) => {
+  pi.on("input", (rawEvent: unknown, ctx: ExtensionContext) => {
     if (isSubagentContext(ctx)) return { action: "continue" };
     const event = (rawEvent ?? {}) as InputEvent;
     const raw = typeof event.text === "string" ? event.text : "";
@@ -638,7 +643,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       return { action: "continue" };
     }
 
-    await syncCalibrationContext(ctx);
+    syncCalibrationContext(ctx);
 
     const now = Date.now();
     activeModel = formatModelName(ctx?.model, activeModel);
@@ -694,7 +699,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
       sessionId: readSessionId(ctx),
       model: activeModel,
       turn: state.turnCount,
-      elapsedMs: now - state.sessionStartMs,
+      elapsedMs: Math.max(0, now - state.sessionStartMs),
       ...(state.enabled ? {} : { offTurns, offToolCalls, offErrors }),
     });
     if (!state.enabled) return;
@@ -731,11 +736,10 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   pi.on("session_tree", async (_event: unknown, ctx: ExtensionContext) => {
     await restoreSession(ctx);
   });
-  pi.on("session_compact", async (_event: unknown, ctx: ExtensionContext) => {
+  pi.on("session_compact", (_event: unknown, ctx: ExtensionContext) => {
     if (isSubagentContext(ctx) || !state.enabled) return;
     state.calibrated = false;
-    persistState();
-    await syncCalibrationContext(ctx);
+    syncCalibrationContext(ctx);
     updateStatus(ctx);
   });
 }

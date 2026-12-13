@@ -22,7 +22,7 @@ Everything is append-only. The system prompt is never modified and earlier turns
 3. **Periodic anchor** (hidden `custom_message`, every 6 turns by default, toggleable) appended after `agent_end` to counter attention dilution in long contexts:
    ```text
    [TEMPORAL ANCHOR #2 | turn=12 | session_elapsed=18m40s | clock=07:10]
-  tools_total=19 (avg=1.4s, slowest=bash 9.2s, errors=2, streak=1) | recent: read(4ms), edit(11ms), bash(3.8s)
+   tools_total=19 (avg=1.4s, slowest=bash 9.2s, errors=2, streak=1) | recent: read(4ms), edit(11ms), bash(3.8s)
    ```
 4. **Tool timing & status bar** (`⏱ T+12:08 · t3 · 9 tools · A:6`). Every tool call is timed (`tool_execution_start` → `tool_execution_end`) and logged locally without adding per-tool tokens to the prompt.
 
