@@ -333,8 +333,8 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
     }
   };
 
-  const syncCalibrationContext = (ctx: ExtensionContext): void => {
-    if (isSubagentContext(ctx)) return;
+  const syncCalibrationContext = (ctx: ExtensionContext): boolean => {
+    if (isSubagentContext(ctx)) return true;
     if (state.enabled && !state.calibrated) {
       try {
         pi.sendMessage(
@@ -347,10 +347,11 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         );
         state.calibrated = true;
         persistState();
+        return true;
       } catch (err) {
         traceError("syncCalibrationContext:calibrate", err);
+        return false;
       }
-      return;
     }
     if (!state.enabled && state.calibrated) {
       try {
@@ -364,10 +365,13 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
         );
         state.calibrated = false;
         persistState();
+        return true;
       } catch (err) {
         traceError("syncCalibrationContext:disable", err);
+        return false;
       }
     }
+    return true;
   };
 
   const emitAnchor = (ctx: ExtensionContext, reason: "periodic" | "manual"): string => {
@@ -543,14 +547,14 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
           }
           state.enabled = true;
           activeModel = formatModelName(ctx?.model, activeModel);
-          syncCalibrationContext(ctx);
+          if (!syncCalibrationContext(ctx)) persistState();
           updateStatus(ctx);
           ctx?.ui?.notify?.("Temporal harness enabled", "info");
           return;
         }
         if (sub === "off") {
           state.enabled = false;
-          syncCalibrationContext(ctx);
+          if (!syncCalibrationContext(ctx)) persistState();
           updateStatus(ctx);
           ctx?.ui?.notify?.("Temporal harness disabled", "info");
           return;
@@ -739,7 +743,7 @@ export default function temporalHarnessExtension(pi: ExtensionApi) {
   pi.on("session_compact", (_event: unknown, ctx: ExtensionContext) => {
     if (isSubagentContext(ctx) || !state.enabled) return;
     state.calibrated = false;
-    syncCalibrationContext(ctx);
+    if (!syncCalibrationContext(ctx)) persistState();
     updateStatus(ctx);
   });
 }
