@@ -6,6 +6,8 @@ Most LLMs have no real feel for elapsed time during long sessions. They can't te
 
 This is a harness-level experiment (no weight changes, no context compaction). It is opt-in by default, so installing it won't touch your normal sessions unless you turn it on.
 
+Current release: **v0.9.2** — see the [releases tab](https://github.com/MSA545/omp-temporal-awareness-extension/releases) for per-version notes.
+
 ## What it actually injects
 
 Everything is append-only. The system prompt is never modified and earlier turns are never rewritten, so prompt caching (`llama.cpp`, ExLlamaV3, cloud prefix caches) stays intact.
